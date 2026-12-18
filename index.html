@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#4f46e5">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>Mon App</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f0f1a; color: #f2f2f7;
+         min-height: 100vh; display: flex; flex-direction: column;
+         padding: env(safe-area-inset-top) 20px env(safe-area-inset-bottom); }
+  header { padding: 24px 0 12px; font-size: 28px; font-weight: 700; }
+  main { flex: 1; display: flex; align-items: center; justify-content: center;
+         text-align: center; color: #8e8ea0; }
+  .status { font-size: 13px; padding: 12px 0 20px; text-align: center; color: #6b6b80; }
+</style>
+</head>
+<body>
+  <header>Mon App</header>
+  <main><p>Ton app est prête.<br>Le contenu arrive bientôt.</p></main>
+  <div class="status" id="status"></div>
+<script>
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+  const s = document.getElementById("status");
+  const maj = () => s.textContent = navigator.onLine ? "En ligne" : "Hors ligne ✓";
+  addEventListener("online", maj); addEventListener("offline", maj); maj();
+</script>
+</body>
+</html>
