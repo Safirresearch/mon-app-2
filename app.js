@@ -1,0 +1,391 @@
+// Mes BD : bibliothèque + lecteur CBZ, 100 % dans le navigateur.
+// Les fichiers CBZ sont stockés sur l'appareil (IndexedDB) : rien n'est envoyé sur internet.
+
+/* ================= Petits outils ================= */
+const $ = s => document.querySelector(s);
+const el = (tag, attrs = {}, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") n.className = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) n.setAttribute(k, v);
+  }
+  n.append(...kids.flat().filter(k => k != null && k !== false));
+  return n;
+};
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+
+let toastTimer;
+function toast(msg, sticky) {
+  const t = $("#toast");
+  t.textContent = msg; t.classList.add("on");
+  clearTimeout(toastTimer);
+  if (!sticky) toastTimer = setTimeout(() => t.classList.remove("on"), 3500);
+}
+
+/* ================= Stockage (IndexedDB) ================= */
+// "books" = fiche de chaque BD (titre, couverture, progression) ; "files" = le fichier CBZ lui-même.
+const DB = (() => {
+  let db;
+  const open = () => db ? Promise.resolve(db) : new Promise((res, rej) => {
+    const r = indexedDB.open("mes-bd", 1);
+    r.onupgradeneeded = () => { r.result.createObjectStore("books", { keyPath: "id" }); r.result.createObjectStore("files"); };
+    r.onsuccess = () => { db = r.result; res(db); };
+    r.onerror = () => rej(r.error);
+  });
+  const run = (stores, mode, fn) => open().then(d => new Promise((res, rej) => {
+    const t = d.transaction(stores, mode);
+    const r = fn(t);
+    t.oncomplete = () => res(r && "result" in r ? r.result : undefined);
+    t.onerror = t.onabort = () => rej(t.error);
+  }));
+  return {
+    all: store => run(store, "readonly", t => t.objectStore(store).getAll()),
+    get: (store, id) => run(store, "readonly", t => t.objectStore(store).get(id)),
+    putBook: (book, file) => run(file ? ["books", "files"] : "books", "readwrite", t => {
+      if (file) t.objectStore("files").put(file, book.id);
+      return t.objectStore("books").put(book);
+    }),
+    remove: id => run(["books", "files"], "readwrite", t => {
+      t.objectStore("files").delete(id);
+      return t.objectStore("books").delete(id);
+    }),
+  };
+})();
+
+/* ================= Lecture des CBZ ================= */
+const IMG_TYPES = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp",
+                    gif: "image/gif", avif: "image/avif", bmp: "image/bmp" };
+const extOf = n => (n.split(".").pop() || "").toLowerCase();
+const mimeOf = n => IMG_TYPES[extOf(n)] || "image/jpeg";
+
+// Garde les images, ignore les dossiers/fichiers cachés (__MACOSX, .DS_Store…), trie 1,2,10 dans l'ordre naturel.
+function listPages(entries) {
+  return entries
+    .filter(e => IMG_TYPES[extOf(e.name)] && !/(^|\/)(__MACOSX|\.)/.test(e.name) && !e.name.endsWith("/"))
+    .sort((a, b) => collator.compare(a.name, b.name));
+}
+
+async function makeCover(blob) {
+  try {
+    const bmp = await createImageBitmap(blob);
+    const w = Math.min(360, bmp.width), h = Math.round(bmp.height * w / bmp.width);
+    const c = document.createElement("canvas"); c.width = w; c.height = h;
+    c.getContext("2d").drawImage(bmp, 0, 0, w, h);
+    const ratio = bmp.width / bmp.height;
+    bmp.close && bmp.close();
+    const cover = await new Promise(r => c.toBlob(r, "image/jpeg", 0.82));
+    return { cover, ratio };
+  } catch { return { cover: null, ratio: null }; }
+}
+
+async function importOne(file) {
+  if (/\.(cbr|rar|cb7|7z|pdf|epub)$/i.test(file.name))
+    throw new Error("format non géré (seulement .cbz / .zip). Convertis-le en CBZ.");
+  const zip = await Zip.open(file);
+  const pages = listPages(zip.entries);
+  if (!pages.length) throw new Error("aucune image trouvée dans l'archive.");
+  const existing = await DB.all("books");
+  if (existing.some(b => b.fileName === file.name && b.size === file.size)) throw new Error("déjà dans la bibliothèque.");
+  const { cover, ratio } = await makeCover(await zip.read(pages[0], mimeOf(pages[0].name)));
+  const book = {
+    id: uid(), title: file.name.replace(/\.(cbz|zip)$/i, ""), fileName: file.name, size: file.size,
+    pages: pages.length, cover, ratios: ratio ? [ratio] : [],
+    addedAt: Date.now(), lastReadAt: null, page: 0, frac: 0,
+  };
+  await DB.putBook(book, file);
+  return book;
+}
+
+async function importFiles(files) {
+  files = [...files];
+  if (!files.length) return;
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); // évite que le navigateur efface les BD
+  let ok = 0;
+  for (const f of files) {
+    toast(`Import de « ${f.name} »…`, true);
+    try { await importOne(f); ok++; }
+    catch (e) { toast(`${f.name} : ${e.message || e}`); await new Promise(r => setTimeout(r, 2500)); }
+  }
+  if (ok) toast(ok === 1 ? "BD ajoutée ✓" : `${ok} BD ajoutées ✓`);
+  else $("#toast").classList.remove("on");
+  if (!location.hash.startsWith("#/read/")) renderLibrary(++routeToken);
+}
+
+/* ================= Écran : bibliothèque ================= */
+let urls = [];
+const objUrl = b => { const u = URL.createObjectURL(b); urls.push(u); return u; };
+const freeUrls = () => { urls.forEach(u => URL.revokeObjectURL(u)); urls = []; };
+let query = "";
+let libScroll = 0;
+
+const pctOf = b => {
+  if (!b.lastReadAt) return 0;
+  return clamp(Math.round(((b.page + (b.frac || 0)) / b.pages) * 100), 1, 100);
+};
+
+function card(b) {
+  const pct = pctOf(b);
+  return el("div", { class: "cardw" },
+    el("a", { class: "card", href: "#/read/" + encodeURIComponent(b.id) },
+      el("div", { class: "cover" },
+        b.cover ? el("img", { src: objUrl(b.cover), alt: "", loading: "lazy" }) : "📖",
+        pct ? el("div", { class: "bar" }, el("i", { style: `width:${pct}%` })) : null),
+      el("div", { class: "ttl" }, b.title),
+      el("div", { class: "sub" }, `${b.pages} pages` + (pct >= 98 ? " · lu ✓" : pct ? ` · ${pct}%` : ""))),
+    el("button", { class: "more", "aria-label": "Options", onclick: () => menu(b) }, "⋯"));
+}
+
+function menu(b) {
+  const d = el("dialog", { class: "sheet" }, el("h3", {}, b.title));
+  const add = (label, fn, cls) => d.append(el("button", { class: cls || "", onclick: async () => { d.close(); await fn(); } }, label));
+  add("✏️  Renommer", async () => {
+    const t = prompt("Nouveau titre :", b.title);
+    if (t && t.trim()) { b.title = t.trim(); await DB.putBook(b); renderLibrary(++routeToken); }
+  });
+  if (b.lastReadAt) add("↺  Marquer comme non lu", async () => {
+    b.lastReadAt = null; b.page = 0; b.frac = 0; await DB.putBook(b); renderLibrary(++routeToken);
+  });
+  add("🗑  Supprimer de l'appareil", async () => {
+    if (confirm(`Supprimer « ${b.title} » ?`)) { await DB.remove(b.id); renderLibrary(++routeToken); }
+  }, "danger");
+  add("Annuler", () => {});
+  d.addEventListener("close", () => d.remove());
+  d.addEventListener("click", e => { if (e.target === d) d.close(); });
+  document.body.append(d); d.showModal();
+}
+
+async function renderLibrary(token) {
+  const books = await DB.all("books");
+  if (token !== routeToken) return;
+  document.body.classList.remove("reading");
+  freeUrls();
+  const app = $("#app"); app.replaceChildren();
+  app.className = "lib";
+
+  const pick = () => $("#picker").click();
+  app.append(el("div", { class: "lib-head" }, el("h1", {}, "📚 Mes BD"), el("button", { class: "btn", onclick: pick }, "+ Ajouter")));
+
+  if (!books.length) {
+    app.append(el("div", { class: "empty" }, el("div", { class: "big" }, "📖"),
+      el("p", {}, "Ta bibliothèque est vide.", el("br"), "Ajoute un fichier .cbz (ou glisse-le ici sur ordinateur)."),
+      el("button", { class: "btn", onclick: pick }, "Ajouter une BD")));
+  } else {
+    const search = el("input", { class: "search", type: "search", placeholder: "Rechercher…", value: query,
+      oninput: e => { query = e.target.value; drawGrid(); } });
+    const recentBox = el("div"), gridBox = el("div");
+    app.append(search, recentBox, gridBox);
+
+    const recent = books.filter(b => b.lastReadAt).sort((a, b) => b.lastReadAt - a.lastReadAt).slice(0, 12);
+    if (recent.length) recentBox.append(el("h2", {}, "Dernières lectures"), el("div", { class: "row" }, recent.map(card)));
+
+    function drawGrid() {
+      const q = query.trim().toLowerCase();
+      const list = books.filter(b => b.title.toLowerCase().includes(q)).sort((a, b) => collator.compare(a.title, b.title));
+      gridBox.replaceChildren(el("h2", {}, `Bibliothèque (${list.length})`),
+        list.length ? el("div", { class: "grid" }, list.map(card)) : el("p", { class: "sub" }, "Aucun résultat."));
+    }
+    drawGrid();
+    const foot = el("div", { class: "foot" }, "Tes BD restent sur cet appareil, rien n'est envoyé en ligne.");
+    app.append(foot);
+    if (navigator.storage && navigator.storage.estimate) navigator.storage.estimate().then(s => {
+      if (s.usage) foot.textContent = `${(s.usage / 1048576).toFixed(0)} Mo utilisés · tes BD restent sur cet appareil, rien n'est envoyé en ligne.`;
+    });
+  }
+  window.scrollTo(0, libScroll);
+}
+
+/* ================= Écran : lecteur ================= */
+const WIDTHS = [["Étroit", "700px"], ["Moyen", "1000px"], ["Large", "100%"]];
+
+async function openReader(id, token) {
+  const book = await DB.get("books", id);
+  const file = book && await DB.get("files", id);
+  if (token !== routeToken) return;
+  if (!book || !file) { location.hash = "#/"; return; }
+  let zip, pages;
+  try { zip = await Zip.open(file); pages = listPages(zip.entries); }
+  catch (e) { toast(e.message); location.hash = "#/"; return; }
+  if (token !== routeToken) return;
+
+  freeUrls();
+  document.body.classList.add("reading");
+  const app = $("#app"); app.replaceChildren(); app.className = "reader";
+  let widthIdx = clamp(+localStorage.getItem("bd-width") || 1, 0, 2);
+  const applyWidth = () => app.style.setProperty("--maxw", WIDTHS[widthIdx][1]);
+  applyWidth();
+
+  /* --- structure --- */
+  const wrap = el("div", { class: "pages" });
+  const items = pages.map((en, i) => {
+    const w = el("div", { class: "page" });
+    if (book.ratios[i]) w.style.setProperty("--r", book.ratios[i]);
+    wrap.append(w);
+    return { i, en, w, url: null, loading: false, want: false };
+  });
+  const first = book.ratios.find(Boolean);
+  if (first) wrap.style.setProperty("--def", first);
+
+  const title = el("div", { class: "t" }, book.title);
+  const widthBtn = el("button", { class: "ibtn", title: "Largeur des pages", onclick: () => {
+    widthIdx = (widthIdx + 1) % 3; localStorage.setItem("bd-width", widthIdx); applyWidth();
+    widthBtn.textContent = "↔ " + WIDTHS[widthIdx][0]; toast("Largeur : " + WIDTHS[widthIdx][0]);
+  } }, "↔ " + WIDTHS[widthIdx][0]);
+  const top = el("div", { class: "topbar" }, el("button", { class: "ibtn", "aria-label": "Retour", onclick: () => history.length > 1 ? history.back() : (location.hash = "#/") }, "←"), title, widthBtn);
+  const slider = el("input", { type: "range", min: 1, max: pages.length, value: 1, "aria-label": "Page" });
+  const counter = el("div", { class: "n" }, `1 / ${pages.length}`);
+  const bot = el("div", { class: "botbar" }, slider, counter);
+  app.append(top, wrap, bot);
+
+  /* --- chargement paresseux des pages --- */
+  let closed = false, cur = 0, active = 0;
+  const queue = [];
+  const pump = () => {
+    while (active < 3 && queue.length) {
+      queue.sort((a, b) => Math.abs(a.i - cur) - Math.abs(b.i - cur));
+      const it = queue.shift();
+      if (!it.want || it.url) { it.loading = false; continue; }
+      active++;
+      fetchPage(it).finally(() => { active--; it.loading = false; pump(); });
+    }
+  };
+  async function fetchPage(it) {
+    try {
+      const blob = await zip.read(it.en, mimeOf(it.en.name));
+      if (closed || !it.want) return;
+      const img = new Image();
+      img.decoding = "async"; img.alt = "";
+      img.onload = () => {
+        const r = img.naturalWidth / img.naturalHeight;
+        if (r && book.ratios[it.i] !== r) { book.ratios[it.i] = r; dirty = true; it.w.style.setProperty("--r", r); }
+        if (r && !wrap.style.getPropertyValue("--def")) wrap.style.setProperty("--def", r);
+      };
+      it.url = URL.createObjectURL(blob);
+      img.src = it.url;
+      it.w.append(img);
+    } catch { it.w.classList.add("err"); }
+  }
+  function unload(it) {
+    it.want = false;
+    if (it.url) { URL.revokeObjectURL(it.url); it.url = null; it.w.replaceChildren(); }
+  }
+  const loadObs = new IntersectionObserver(es => es.forEach(e => {
+    if (!e.isIntersecting) return;
+    const it = items[+e.target.dataset.i];
+    it.want = true;
+    if (!it.url && !it.loading) { it.loading = true; queue.push(it); }
+  }), { rootMargin: "150% 0px" });
+  const unloadObs = new IntersectionObserver(es => es.forEach(e => {
+    if (!e.isIntersecting) unload(items[+e.target.dataset.i]);
+  }), { rootMargin: "600% 0px" });
+  items.forEach(it => { it.w.dataset.i = it.i; loadObs.observe(it.w); unloadObs.observe(it.w); });
+  const pumpTimer = setInterval(pump, 120);
+
+  /* --- position / sauvegarde --- */
+  let dirty = false, saveTimer;
+  const posNow = () => {
+    const y = scrollY + 8 - wrap.offsetTop;
+    let lo = 0, hi = items.length - 1;
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (items[m].w.offsetTop <= y) lo = m; else hi = m - 1; }
+    const w = items[lo].w;
+    return { i: lo, f: clamp((y - w.offsetTop) / (w.offsetHeight || 1), 0, 1) };
+  };
+  const save = () => {
+    clearTimeout(saveTimer);
+    if (!dirty) return;
+    dirty = false;
+    DB.putBook(book).catch(() => {});
+  };
+  let lastY = scrollY, ticking = false;
+  const onScroll = () => {
+    if (ticking) return; ticking = true;
+    requestAnimationFrame(() => {
+      ticking = false;
+      if (closed) return;
+      const atEnd = innerHeight + scrollY >= document.documentElement.scrollHeight - 4;
+      const p = posNow(), i = atEnd ? pages.length - 1 : p.i, f = p.f;
+      cur = i;
+      counter.textContent = `${i + 1} / ${pages.length}`; slider.value = i + 1;
+      const pg = atEnd ? pages.length - 1 : i, fr = atEnd ? 1 : f;
+      if (pg !== book.page || Math.abs(fr - (book.frac || 0)) > 0.02 || !book.lastReadAt) {
+        book.page = pg; book.frac = fr; book.lastReadAt = Date.now(); dirty = true;
+        clearTimeout(saveTimer); saveTimer = setTimeout(save, 700);
+      }
+      const dy = scrollY - lastY;
+      if (scrollY < 60 || dy < -12) { top.classList.remove("hidden"); bot.classList.remove("hidden"); }
+      else if (dy > 12) { top.classList.add("hidden"); bot.classList.add("hidden"); }
+      if (Math.abs(dy) > 12) lastY = scrollY;
+    });
+  };
+  const goto = (i, f = 0) => {
+    i = clamp(i, 0, items.length - 1);
+    const w = items[i].w;
+    window.scrollTo(0, wrap.offsetTop + w.offsetTop + f * w.offsetHeight);
+  };
+  slider.addEventListener("input", () => goto(+slider.value - 1));
+  wrap.addEventListener("click", () => { const h = top.classList.toggle("hidden"); bot.classList.toggle("hidden", h); });
+  const onKey = e => {
+    if (e.target.tagName === "INPUT" && e.target.type !== "range") return;
+    if (e.key === "ArrowRight") { goto(posNow().i + 1); e.preventDefault(); }
+    else if (e.key === "ArrowLeft") { const p = posNow(); goto(p.f > 0.05 ? p.i : p.i - 1); e.preventDefault(); }
+    else if (e.key === "Escape") history.length > 1 ? history.back() : (location.hash = "#/");
+  };
+  const onHide = () => { if (document.visibilityState === "hidden") save(); };
+  addEventListener("scroll", onScroll, { passive: true });
+  addEventListener("keydown", onKey);
+  document.addEventListener("visibilitychange", onHide);
+  addEventListener("pagehide", save);
+
+  closeReader = () => {
+    closed = true; save();
+    clearInterval(pumpTimer);
+    loadObs.disconnect(); unloadObs.disconnect();
+    removeEventListener("scroll", onScroll); removeEventListener("keydown", onKey);
+    document.removeEventListener("visibilitychange", onHide); removeEventListener("pagehide", save);
+    items.forEach(it => it.url && URL.revokeObjectURL(it.url));
+    closeReader = () => {};
+  };
+
+  // Reprend là où on s'était arrêté (sauf si la BD était terminée : on repart du début).
+  const done = book.lastReadAt && book.page >= pages.length - 1 && book.frac > 0.9;
+  window.scrollTo(0, 0);
+  if (book.lastReadAt && !done) requestAnimationFrame(() => { goto(book.page, book.frac || 0); onScroll(); });
+  else onScroll();
+}
+
+/* ================= Navigation ================= */
+let routeToken = 0;
+let closeReader = () => {};
+let wasReading = false;
+
+function route() {
+  const token = ++routeToken;
+  closeReader();
+  const m = location.hash.match(/^#\/read\/(.+)$/);
+  if (m) {
+    if (!wasReading) libScroll = scrollY;
+    wasReading = true;
+    openReader(decodeURIComponent(m[1]), token);
+  } else {
+    wasReading = false;
+    renderLibrary(token);
+  }
+}
+addEventListener("hashchange", route);
+
+/* ================= Ajout de fichiers ================= */
+$("#picker").addEventListener("change", e => { importFiles(e.target.files); e.target.value = ""; });
+let dragDepth = 0;
+addEventListener("dragenter", e => { if (e.dataTransfer && [...e.dataTransfer.types].includes("Files")) { dragDepth++; $("#drop").classList.add("on"); } });
+addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("#drop").classList.remove("on"); } });
+addEventListener("dragover", e => e.preventDefault());
+addEventListener("drop", e => {
+  e.preventDefault(); dragDepth = 0; $("#drop").classList.remove("on");
+  if (e.dataTransfer && e.dataTransfer.files.length) importFiles(e.dataTransfer.files);
+});
+
+/* ================= Démarrage ================= */
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+route();
