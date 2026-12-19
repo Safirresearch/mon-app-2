@@ -64,7 +64,7 @@ const Zip = (() => {
       if (u32(h, 0) !== 0x04034b50) throw new Error("Archive corrompue.");
       const start = en.off + 30 + u16(h, 26) + u16(h, 28);
       const raw = blob.slice(start, start + en.comp);
-      if (en.method === 0) return new Blob([raw], { type });
+      if (en.method === 0) return new Blob([await raw.arrayBuffer()], { type });
       if (en.method === 8) {
         if (typeof DecompressionStream === "undefined")
           throw new Error("Navigateur trop ancien pour décompresser ce CBZ (mets-le à jour).");

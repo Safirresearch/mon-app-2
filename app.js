@@ -57,6 +57,29 @@ const DB = (() => {
   };
 })();
 
+/* ================= Local + cloud ================= */
+// Les BD "cloud" (b.cloud) vivent sur ton stockage privé ; les autres sont sur cet appareil.
+let cloudBooks = [];
+async function loadBooks() {
+  const local = await DB.all("books");
+  cloudBooks = [];
+  if (Cloud.on()) {
+    try { cloudBooks = await Cloud.library(); } catch (e) { toast("☁ " + e.message); }
+  }
+  return [...local, ...cloudBooks];
+}
+// Enregistre une fiche (titre / dossier / progression) au bon endroit.
+async function persist(b, progressOnly) {
+  if (!b.cloud) return DB.putBook(b);
+  const prog = b.lastReadAt ? { page: b.page, frac: b.frac || 0, lastReadAt: b.lastReadAt } : null;
+  if (progressOnly) return Cloud.progress(b.id, prog);
+  await Cloud.patch(b.id, { title: b.title, folder: b.folder || null });
+  await Cloud.progress(b.id, prog);
+}
+const persistAll = async (list) => { for (const b of list) await persist(b); };
+const removeBook = b => b.cloud ? Cloud.remove(b.id) : DB.remove(b.id);
+const guard = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message || String(e)); } };
+
 /* ================= Lecture des CBZ ================= */
 const IMG_TYPES = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp",
                     gif: "image/gif", avif: "image/avif", bmp: "image/bmp" };
@@ -89,16 +112,18 @@ async function importOne(file) {
   const zip = await Zip.open(file);
   const pages = listPages(zip.entries);
   if (!pages.length) throw new Error("aucune image trouvée dans l'archive.");
-  const existing = await DB.all("books");
+  const dest = Cloud.on() && (Cloud.cfg().dest || "cloud") === "cloud" ? "cloud" : "local";
+  const existing = dest === "cloud" ? (await Cloud.library()) : await DB.all("books");
   const same = existing.find(b => b.fileName === file.name && b.size === file.size);
   if (same && same.offloaded) { same.offloaded = false; await DB.putBook(same, file); return same; } // BD libérée : on remet le fichier
   if (same) throw new Error("déjà dans la bibliothèque.");
-  if (navigator.storage && navigator.storage.estimate) {
+  if (dest === "local" && navigator.storage && navigator.storage.estimate) {
     const { usage, quota } = await navigator.storage.estimate();
     if (quota && quota - usage < file.size * 1.05)
       throw new Error(`plus assez de place (${fmtSize(Math.max(0, quota - usage))} libres). Libère de l'espace avec « ⋯ » sur d'autres BD.`);
   }
   const { cover, ratio } = await makeCover(await zip.read(pages[0], mimeOf(pages[0].name)));
+  const cloud = dest === "cloud";
   const book = {
     id: uid(), title: file.name.replace(/\.(cbz|zip)$/i, ""), fileName: file.name, size: file.size,
     pages: pages.length, cover, ratios: ratio ? [ratio] : [],
@@ -108,6 +133,11 @@ async function importOne(file) {
   const f = [...new Set(existing.map(b => b.folder).filter(Boolean))]
     .filter(n => t.startsWith(n.toLowerCase())).sort((a, b) => b.length - a.length)[0];
   if (f) book.folder = f;
+  if (cloud) {
+    const meta = { id: book.id, title: book.title, fileName: book.fileName, size: book.size, pages: book.pages, folder: book.folder, addedAt: book.addedAt };
+    await Cloud.upload(file, meta, book.cover, book.ratios, p => toast(`Envoi vers le cloud « ${file.name} » : ${Math.round(p * 100)} %`, true));
+    return book;
+  }
   await DB.putBook(book, file);
   return book;
 }
@@ -151,7 +181,8 @@ function card(b) {
           $("#picker").click();
         } : null },
       el("div", { class: "cover" },
-        b.cover ? el("img", { src: objUrl(b.cover), alt: "", loading: "lazy" }) : "📖",
+        b.cloud ? el("img", { src: b.coverUrl, alt: "", loading: "lazy" }) : b.cover ? el("img", { src: objUrl(b.cover), alt: "", loading: "lazy" }) : "📖",
+        b.cloud ? el("span", { class: "badge" }, "☁") : null,
         b.offloaded ? el("span", { class: "badge" }, "☁ libérée") : null,
         pct ? el("div", { class: "bar" }, el("i", { style: `width:${pct}%` })) : null),
       el("div", { class: "ttl" }, b.title),
@@ -161,23 +192,23 @@ function card(b) {
 
 function menu(b) {
   const d = el("dialog", { class: "sheet" }, el("h3", {}, b.title));
-  const add = (label, fn, cls) => d.append(el("button", { class: cls || "", onclick: async () => { d.close(); await fn(); } }, label));
+  const add = (label, fn, cls) => d.append(el("button", { class: cls || "", onclick: async () => { d.close(); try { await fn(); } catch (e) { toast(e.message || String(e)); } } }, label));
   add("✏️  Renommer", async () => {
     const t = prompt("Nouveau titre :", b.title);
-    if (t && t.trim()) { b.title = t.trim(); await DB.putBook(b); renderLibrary(++routeToken); }
+    if (t && t.trim()) { b.title = t.trim(); await persist(b); renderLibrary(++routeToken); }
   });
   add("📁  Ranger dans un dossier…", () => pickFolder(b));
-  if (b.folder) add("⤴  Sortir du dossier", async () => { b.folder = null; await DB.putBook(b); renderLibrary(++routeToken); });
+  if (b.folder) add("⤴  Sortir du dossier", async () => { b.folder = null; await persist(b); renderLibrary(++routeToken); });
   if (b.lastReadAt) add("↺  Marquer comme non lu", async () => {
-    b.lastReadAt = null; b.page = 0; b.frac = 0; await DB.putBook(b); renderLibrary(++routeToken);
+    b.lastReadAt = null; b.page = 0; b.frac = 0; await persist(b); renderLibrary(++routeToken);
   });
-  if (!b.offloaded) add("☁️  Libérer l'espace (garde la BD dans la liste)", async () => {
+  if (!b.offloaded && !b.cloud) add("☁️  Libérer l'espace (garde la BD dans la liste)", async () => {
     if (confirm(`Supprimer le fichier de « ${b.title} » (${fmtSize(b.size)}) ? Elle reste dans la liste avec sa progression ; il faudra remettre le fichier pour la relire.`)) {
       b.offloaded = true; await DB.putBook(b); await DB.removeFile(b.id); renderLibrary(++routeToken);
     }
   });
-  add("🗑  Supprimer de l'appareil", async () => {
-    if (confirm(`Supprimer « ${b.title} » ?`)) { await DB.remove(b.id); renderLibrary(++routeToken); }
+  add(b.cloud ? "🗑  Supprimer du cloud" : "🗑  Supprimer de l'appareil", async () => {
+    if (confirm(`Supprimer « ${b.title} » ?`)) { await removeBook(b); renderLibrary(++routeToken); }
   }, "danger");
   add("Annuler", () => {});
   d.addEventListener("close", () => d.remove());
@@ -185,13 +216,40 @@ function menu(b) {
   document.body.append(d); d.showModal();
 }
 
+function settings() {
+  const c = Cloud.cfg() || {};
+  const url = el("input", { class: "search", type: "url", placeholder: "Adresse du cloud (https://….workers.dev)", value: c.url || "", autocapitalize: "off" });
+  const pw = el("input", { class: "search", type: "password", placeholder: "Mot de passe du cloud", value: c.pw || "" });
+  const dest = el("select", { class: "search" }, el("option", { value: "cloud" }, "Nouvelles BD → cloud ☁"), el("option", { value: "local" }, "Nouvelles BD → cet appareil 📱"));
+  dest.value = c.dest || "cloud";
+  const d = el("dialog", { class: "sheet" }, el("h3", {}, "☁ Cloud privé (lire sur tous tes appareils, PC éteint)"), url, pw, dest);
+  const add = (label, fn, cls) => d.append(el("button", { class: cls || "", onclick: fn }, label));
+  add("✅  Tester et enregistrer", async () => {
+    const n = { url: url.value.trim().replace(/\/+$/, ""), pw: pw.value, dest: dest.value };
+    if (!n.url || !n.pw) return toast("Renseigne l'adresse et le mot de passe.");
+    try { await Cloud.test(n);  } catch (e) { return toast(e.message); }
+    Cloud.set(n); d.close(); toast("Cloud connecté ✓"); renderLibrary(++routeToken);
+  });
+  if (Cloud.on()) {
+    add("📲  Copier le lien pour configurer le téléphone", async () => {
+      const l = Cloud.linkFor(Cloud.cfg());
+      try { await navigator.clipboard.writeText(l); toast("Lien copié : ouvre-le sur ton téléphone (il contient ton mot de passe, ne le partage pas)."); }
+      catch { prompt("Copie ce lien et ouvre-le sur ton téléphone :", l); }
+    });
+    add("Déconnecter le cloud", () => { Cloud.set(null); d.close(); renderLibrary(++routeToken); }, "danger");
+  }
+  add("Fermer", () => d.close());
+  d.addEventListener("close", () => d.remove());
+  document.body.append(d); d.showModal();
+}
+
 async function pickFolder(b) {
-  const names = [...new Set((await DB.all("books")).map(x => x.folder).filter(Boolean))].sort(collator.compare);
+  const names = [...new Set((await loadBooks()).map(x => x.folder).filter(Boolean))].sort(collator.compare);
   const d = el("dialog", { class: "sheet" }, el("h3", {}, `Ranger « ${b.title} » dans…`));
-  const move = async name => { d.close(); b.folder = name; await DB.putBook(b); renderLibrary(++routeToken); };
+  const move = async name => { d.close(); b.folder = name; try { await persist(b); } catch (e) { toast(e.message); } renderLibrary(++routeToken); };
   names.filter(n => n !== b.folder).forEach(n => d.append(el("button", { onclick: () => move(n) }, "📁  " + n)));
   d.append(el("button", { onclick: () => {
-    const n = prompt("Nom du nouveau dossier (ex : Spirou) :", b.title.replace(/[\s_-]*(tome|vol(ume)?|t)?[\s._-]*\d+.*$/i, "").trim());
+    const n = prompt("Nom du nouveau dossier (ex : Spirou) :", b.title.replace(/[\s_-]+(?:tome|vol(?:ume)?|t)?[\s._-]*\d+.*$/i, "").trim());
     if (n && n.trim()) move(n.trim());
   } }, "➕  Nouveau dossier…"), el("button", { onclick: () => d.close() }, "Annuler"));
   d.addEventListener("close", () => d.remove());
@@ -201,17 +259,17 @@ async function pickFolder(b) {
 
 function folderMenu(name, list) {
   const d = el("dialog", { class: "sheet" }, el("h3", {}, "📁 " + name));
-  const add = (label, fn, cls) => d.append(el("button", { class: cls || "", onclick: async () => { d.close(); await fn(); } }, label));
+  const add = (label, fn, cls) => d.append(el("button", { class: cls || "", onclick: async () => { d.close(); try { await fn(); } catch (e) { toast(e.message || String(e)); } } }, label));
   add("✏️  Renommer le dossier", async () => {
     const t = prompt("Nouveau nom :", name);
     if (t && t.trim() && t.trim() !== name) {
-      for (const b of list) { b.folder = t.trim(); await DB.putBook(b); }
+      for (const b of list) { b.folder = t.trim(); await persist(b); }
       renderLibrary(++routeToken);
     }
   });
   add("📤  Vider le dossier (les BD sont conservées)", async () => {
     if (confirm(`Sortir les ${list.length} BD du dossier « ${name} » ? Elles restent dans la bibliothèque.`)) {
-      for (const b of list) { b.folder = null; await DB.putBook(b); }
+      for (const b of list) { b.folder = null; await persist(b); }
       if (location.hash.startsWith("#/f/")) location.hash = "#/"; else renderLibrary(++routeToken);
     }
   });
@@ -222,11 +280,11 @@ function folderMenu(name, list) {
 }
 
 function folderCard(name, list) {
-  const first = [...list].sort((a, b) => collator.compare(a.title, b.title)).find(b => b.cover);
+  const first = [...list].sort((a, b) => collator.compare(a.title, b.title)).find(b => b.cover || b.cloud);
   const read = list.filter(b => pctOf(b) >= 98).length;
   return el("div", { class: "cardw folder" },
     el("a", { class: "card", href: "#/f/" + encodeURIComponent(name) },
-      el("div", { class: "cover" }, first ? el("img", { src: objUrl(first.cover), alt: "", loading: "lazy" }) : "📁",
+      el("div", { class: "cover" }, first ? el("img", { src: first.cloud ? first.coverUrl : objUrl(first.cover), alt: "", loading: "lazy" }) : "📁",
         el("span", { class: "badge" }, "📁 " + list.length)),
       el("div", { class: "ttl" }, name),
       el("div", { class: "sub" }, `${list.length} BD` + (read ? ` · ${read} lue${read > 1 ? "s" : ""}` : ""))),
@@ -234,7 +292,7 @@ function folderCard(name, list) {
 }
 
 async function renderLibrary(token) {
-  const books = await DB.all("books");
+  const books = await loadBooks();
   if (token !== routeToken) return;
   document.body.classList.remove("reading");
   freeUrls();
@@ -249,6 +307,7 @@ async function renderLibrary(token) {
   app.append(el("div", { class: "lib-head" },
     folder ? el("button", { class: "ibtn", "aria-label": "Retour", onclick: () => (location.hash = "#/") }, "←") : null,
     el("h1", {}, folder ? "📁 " + folder : "📚 Mes BD"),
+    el("button", { class: "ibtn", "aria-label": "Réglages", onclick: settings }, Cloud.on() ? "☁⚙" : "⚙"),
     el("button", { class: "btn", onclick: pick }, "+ Ajouter")));
 
   if (!books.length) {
@@ -314,8 +373,13 @@ async function renderLibrary(token) {
 const WIDTHS = [["Étroit", "700px"], ["Moyen", "1000px"], ["Large", "100%"]];
 
 async function openReader(id, token) {
-  const book = await DB.get("books", id);
-  const file = book && await DB.get("files", id);
+  let book = await DB.get("books", id), file = book && await DB.get("files", id);
+  if (!book && Cloud.on()) {
+    try {
+      book = (cloudBooks.length ? cloudBooks : await Cloud.library()).find(x => x.id === id);
+      if (book) { file = Cloud.remoteFile(id, book.size); book.ratios = await Cloud.getRatios(id).catch(() => []); }
+    } catch (e) { toast("☁ " + e.message); }
+  }
   if (token !== routeToken) return;
   if (!book || !file) { location.hash = "#/"; return; }
   let zip, pages;
@@ -409,7 +473,8 @@ async function openReader(id, token) {
     clearTimeout(saveTimer);
     if (!dirty) return;
     dirty = false;
-    DB.putBook(book).catch(() => {});
+    persist(book, true).catch(() => {});
+    if (book.cloud) Cloud.putRatios(book.id, book.ratios).catch(() => {});
   };
   let lastY = scrollY, ticking = false;
   const onScroll = () => {
@@ -476,6 +541,12 @@ let wasReading = false;
 function route() {
   const token = ++routeToken;
   closeReader();
+  const su = location.hash.match(/^#\/setup\/(.+)$/);
+  if (su) {
+    try { const c = Cloud.parseLink(su[1]); Cloud.set({ url: c.url, pw: c.pw, dest: "cloud" }); toast("Cloud connecté ✓"); }
+    catch { toast("Lien de configuration invalide."); }
+    history.replaceState(null, "", location.pathname + "#/"); // efface le mot de passe de la barre d'adresse
+  }
   const m = location.hash.match(/^#\/read\/(.+)$/);
   if (m) {
     if (!wasReading) libScroll = scrollY;

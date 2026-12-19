@@ -7,6 +7,11 @@ Lecteur de bandes dessinées **CBZ** qui marche sur téléphone et ordinateur, *
 - « Dernières lectures » en haut, avec barre de progression ; la lecture reprend là où tu t'étais arrêté.
 - Curseur de pages en bas, flèches ←/→ au clavier, bouton « ↔ » pour changer la largeur des pages.
 
+## Cloud privé (lire PC éteint)
+Voir `worker/LISEZ-MOI.md` : tu ajoutes tes CBZ depuis le PC, ils sont stockés dans ton propre espace Cloudflare R2
+(protégé par un mot de passe) et le téléphone les lit page par page, sans les télécharger. Sans cloud configuré,
+l'app garde tout en local sur chaque appareil.
+
 ## Vie privée
 Les BD sont stockées **dans le navigateur de l'appareil** (IndexedDB) et ne sont jamais envoyées sur internet.
 Le site lui-même ne contient aucune BD. Conséquence : la bibliothèque est propre à chaque appareil
