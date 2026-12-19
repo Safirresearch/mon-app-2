@@ -93,8 +93,12 @@ async function importOne(file) {
   const book = {
     id: uid(), title: file.name.replace(/\.(cbz|zip)$/i, ""), fileName: file.name, size: file.size,
     pages: pages.length, cover, ratios: ratio ? [ratio] : [],
-    addedAt: Date.now(), lastReadAt: null, page: 0, frac: 0,
+    addedAt: Date.now(), lastReadAt: null, page: 0, frac: 0, folder: null,
   };
+  const t = book.title.toLowerCase();
+  const f = [...new Set(existing.map(b => b.folder).filter(Boolean))]
+    .filter(n => t.startsWith(n.toLowerCase())).sort((a, b) => b.length - a.length)[0];
+  if (f) book.folder = f;
   await DB.putBook(book, file);
   return book;
 }
@@ -145,6 +149,8 @@ function menu(b) {
     const t = prompt("Nouveau titre :", b.title);
     if (t && t.trim()) { b.title = t.trim(); await DB.putBook(b); renderLibrary(++routeToken); }
   });
+  add("📁  Ranger dans un dossier…", () => pickFolder(b));
+  if (b.folder) add("⤴  Sortir du dossier", async () => { b.folder = null; await DB.putBook(b); renderLibrary(++routeToken); });
   if (b.lastReadAt) add("↺  Marquer comme non lu", async () => {
     b.lastReadAt = null; b.page = 0; b.frac = 0; await DB.putBook(b); renderLibrary(++routeToken);
   });
@@ -157,6 +163,54 @@ function menu(b) {
   document.body.append(d); d.showModal();
 }
 
+async function pickFolder(b) {
+  const names = [...new Set((await DB.all("books")).map(x => x.folder).filter(Boolean))].sort(collator.compare);
+  const d = el("dialog", { class: "sheet" }, el("h3", {}, `Ranger « ${b.title} » dans…`));
+  const move = async name => { d.close(); b.folder = name; await DB.putBook(b); renderLibrary(++routeToken); };
+  names.filter(n => n !== b.folder).forEach(n => d.append(el("button", { onclick: () => move(n) }, "📁  " + n)));
+  d.append(el("button", { onclick: () => {
+    const n = prompt("Nom du nouveau dossier (ex : Spirou) :", b.title.replace(/[\s_-]*(tome|vol(ume)?|t)?[\s._-]*\d+.*$/i, "").trim());
+    if (n && n.trim()) move(n.trim());
+  } }, "➕  Nouveau dossier…"), el("button", { onclick: () => d.close() }, "Annuler"));
+  d.addEventListener("close", () => d.remove());
+  d.addEventListener("click", e => { if (e.target === d) d.close(); });
+  document.body.append(d); d.showModal();
+}
+
+function folderMenu(name, list) {
+  const d = el("dialog", { class: "sheet" }, el("h3", {}, "📁 " + name));
+  const add = (label, fn, cls) => d.append(el("button", { class: cls || "", onclick: async () => { d.close(); await fn(); } }, label));
+  add("✏️  Renommer le dossier", async () => {
+    const t = prompt("Nouveau nom :", name);
+    if (t && t.trim() && t.trim() !== name) {
+      for (const b of list) { b.folder = t.trim(); await DB.putBook(b); }
+      renderLibrary(++routeToken);
+    }
+  });
+  add("📤  Vider le dossier (les BD sont conservées)", async () => {
+    if (confirm(`Sortir les ${list.length} BD du dossier « ${name} » ? Elles restent dans la bibliothèque.`)) {
+      for (const b of list) { b.folder = null; await DB.putBook(b); }
+      if (location.hash.startsWith("#/f/")) location.hash = "#/"; else renderLibrary(++routeToken);
+    }
+  });
+  add("Annuler", () => {});
+  d.addEventListener("close", () => d.remove());
+  d.addEventListener("click", e => { if (e.target === d) d.close(); });
+  document.body.append(d); d.showModal();
+}
+
+function folderCard(name, list) {
+  const first = [...list].sort((a, b) => collator.compare(a.title, b.title)).find(b => b.cover);
+  const read = list.filter(b => pctOf(b) >= 98).length;
+  return el("div", { class: "cardw folder" },
+    el("a", { class: "card", href: "#/f/" + encodeURIComponent(name) },
+      el("div", { class: "cover" }, first ? el("img", { src: objUrl(first.cover), alt: "", loading: "lazy" }) : "📁",
+        el("span", { class: "badge" }, "📁 " + list.length)),
+      el("div", { class: "ttl" }, name),
+      el("div", { class: "sub" }, `${list.length} BD` + (read ? ` · ${read} lue${read > 1 ? "s" : ""}` : ""))),
+    el("button", { class: "more", "aria-label": "Options", onclick: () => folderMenu(name, list) }, "⋯"));
+}
+
 async function renderLibrary(token) {
   const books = await DB.all("books");
   if (token !== routeToken) return;
@@ -166,7 +220,14 @@ async function renderLibrary(token) {
   app.className = "lib";
 
   const pick = () => $("#picker").click();
-  app.append(el("div", { class: "lib-head" }, el("h1", {}, "📚 Mes BD"), el("button", { class: "btn", onclick: pick }, "+ Ajouter")));
+  const hashFolder = (location.hash.match(/^#\/f\/(.+)$/) || [])[1];
+  if (hashFolder && !books.some(b => b.folder === decodeURIComponent(hashFolder))) { location.hash = "#/"; return; }
+  const fm = location.hash.match(/^#\/f\/(.+)$/);
+  const folder = fm ? decodeURIComponent(fm[1]) : null;
+  app.append(el("div", { class: "lib-head" },
+    folder ? el("button", { class: "ibtn", "aria-label": "Retour", onclick: () => (location.hash = "#/") }, "←") : null,
+    el("h1", {}, folder ? "📁 " + folder : "📚 Mes BD"),
+    el("button", { class: "btn", onclick: pick }, "+ Ajouter")));
 
   if (!books.length) {
     app.append(el("div", { class: "empty" }, el("div", { class: "big" }, "📖"),
@@ -178,14 +239,28 @@ async function renderLibrary(token) {
     const recentBox = el("div"), gridBox = el("div");
     app.append(search, recentBox, gridBox);
 
-    const recent = books.filter(b => b.lastReadAt).sort((a, b) => b.lastReadAt - a.lastReadAt).slice(0, 12);
+    const recent = folder ? [] : books.filter(b => b.lastReadAt).sort((a, b) => b.lastReadAt - a.lastReadAt).slice(0, 12);
     if (recent.length) recentBox.append(el("h2", {}, "Dernières lectures"), el("div", { class: "row" }, recent.map(card)));
 
     function drawGrid() {
       const q = query.trim().toLowerCase();
-      const list = books.filter(b => b.title.toLowerCase().includes(q)).sort((a, b) => collator.compare(a.title, b.title));
-      gridBox.replaceChildren(el("h2", {}, `Bibliothèque (${list.length})`),
-        list.length ? el("div", { class: "grid" }, list.map(card)) : el("p", { class: "sub" }, "Aucun résultat."));
+      const byTitle = (a, b) => collator.compare(a.title, b.title);
+      let cards, count;
+      if (q) { // recherche : dans toutes les BD, dossiers compris
+        const list = books.filter(b => b.title.toLowerCase().includes(q) || (b.folder || "").toLowerCase().includes(q)).sort(byTitle);
+        cards = list.map(card); count = list.length;
+      } else if (folder) {
+        const list = books.filter(b => b.folder === folder).sort(byTitle);
+        cards = list.map(card); count = list.length;
+      } else {
+        const groups = new Map();
+        books.filter(b => b.folder).forEach(b => groups.set(b.folder, [...(groups.get(b.folder) || []), b]));
+        const loose = books.filter(b => !b.folder);
+        const all = [...[...groups].map(([n, l]) => ({ t: n, c: folderCard(n, l) })), ...loose.map(b => ({ t: b.title, c: card(b) }))];
+        cards = all.sort((a, b) => collator.compare(a.t, b.t)).map(x => x.c); count = all.length;
+      }
+      gridBox.replaceChildren(el("h2", {}, folder && !q ? `${count} BD` : `Bibliothèque (${count})`),
+        count ? el("div", { class: "grid" }, cards) : el("p", { class: "sub" }, folder && !q ? "Dossier vide." : "Aucun résultat."));
     }
     drawGrid();
     const foot = el("div", { class: "foot" }, "Tes BD restent sur cet appareil, rien n'est envoyé en ligne.");

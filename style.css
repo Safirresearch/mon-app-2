@@ -79,3 +79,7 @@ dialog.sheet button { display: block; width: 100%; text-align: left; background:
                       padding: 14px; margin-top: 8px; font-size: 16px; }
 dialog.sheet button.danger { color: var(--danger); }
 @media (min-width: 700px) { dialog.sheet { margin: auto; border-radius: 18px; } }
+
+.badge { position: absolute; left: 6px; bottom: 8px; background: rgba(0,0,0,.7); border-radius: 8px; padding: 3px 8px; font-size: 12px; font-weight: 600; }
+.folder .cover { outline: 2px solid var(--acc); outline-offset: -2px; box-shadow: 4px 4px 0 -1px #2a2a55, 8px 8px 0 -2px #20203c, 0 4px 14px rgba(0,0,0,.4); }
+.lib-head .ibtn { flex: none; }

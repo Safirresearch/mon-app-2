@@ -1,6 +1,6 @@
 // Garde l'app en mémoire pour qu'elle marche sans connexion.
 // Réseau d'abord (tu as toujours la dernière version quand tu es en ligne), cache en secours hors ligne.
-const CACHE = "mes-bd-v2";
+const CACHE = "mes-bd-v3";
 const FILES = ["./", "./index.html", "./style.css", "./app.js", "./zip.js", "./manifest.json", "./icon-192.png", "./icon-512.png"];
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)));
