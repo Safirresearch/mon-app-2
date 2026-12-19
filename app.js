@@ -13,6 +13,7 @@ const el = (tag, attrs = {}, ...kids) => {
   n.append(...kids.flat().filter(k => k != null && k !== false));
   return n;
 };
+const fmtSize = n => n >= 1073741824 ? (n / 1073741824).toFixed(1) + " Go" : Math.max(1, Math.round(n / 1048576)) + " Mo";
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
@@ -48,6 +49,7 @@ const DB = (() => {
       if (file) t.objectStore("files").put(file, book.id);
       return t.objectStore("books").put(book);
     }),
+    removeFile: id => run("files", "readwrite", t => t.objectStore("files").delete(id)),
     remove: id => run(["books", "files"], "readwrite", t => {
       t.objectStore("files").delete(id);
       return t.objectStore("books").delete(id);
@@ -88,7 +90,14 @@ async function importOne(file) {
   const pages = listPages(zip.entries);
   if (!pages.length) throw new Error("aucune image trouvée dans l'archive.");
   const existing = await DB.all("books");
-  if (existing.some(b => b.fileName === file.name && b.size === file.size)) throw new Error("déjà dans la bibliothèque.");
+  const same = existing.find(b => b.fileName === file.name && b.size === file.size);
+  if (same && same.offloaded) { same.offloaded = false; await DB.putBook(same, file); return same; } // BD libérée : on remet le fichier
+  if (same) throw new Error("déjà dans la bibliothèque.");
+  if (navigator.storage && navigator.storage.estimate) {
+    const { usage, quota } = await navigator.storage.estimate();
+    if (quota && quota - usage < file.size * 1.05)
+      throw new Error(`plus assez de place (${fmtSize(Math.max(0, quota - usage))} libres). Libère de l'espace avec « ⋯ » sur d'autres BD.`);
+  }
   const { cover, ratio } = await makeCover(await zip.read(pages[0], mimeOf(pages[0].name)));
   const book = {
     id: uid(), title: file.name.replace(/\.(cbz|zip)$/i, ""), fileName: file.name, size: file.size,
@@ -111,7 +120,9 @@ async function importFiles(files) {
   for (const f of files) {
     toast(`Import de « ${f.name} »…`, true);
     try { await importOne(f); ok++; }
-    catch (e) { toast(`${f.name} : ${e.message || e}`); await new Promise(r => setTimeout(r, 2500)); }
+    catch (e) {
+      const msg = e && e.name === "QuotaExceededError" ? "plus assez de place sur l'appareil." : (e.message || e);
+      toast(`${f.name} : ${msg}`); await new Promise(r => setTimeout(r, 2500)); }
   }
   if (ok) toast(ok === 1 ? "BD ajoutée ✓" : `${ok} BD ajoutées ✓`);
   else $("#toast").classList.remove("on");
@@ -123,6 +134,7 @@ let urls = [];
 const objUrl = b => { const u = URL.createObjectURL(b); urls.push(u); return u; };
 const freeUrls = () => { urls.forEach(u => URL.revokeObjectURL(u)); urls = []; };
 let query = "";
+let moreObs = null;
 let libScroll = 0;
 
 const pctOf = b => {
@@ -133,12 +145,17 @@ const pctOf = b => {
 function card(b) {
   const pct = pctOf(b);
   return el("div", { class: "cardw" },
-    el("a", { class: "card", href: "#/read/" + encodeURIComponent(b.id) },
+    el("a", { class: "card" + (b.offloaded ? " off" : ""), href: "#/read/" + encodeURIComponent(b.id),
+        onclick: b.offloaded ? e => {
+          e.preventDefault(); toast(`BD libérée : choisis à nouveau le fichier « ${b.fileName} » pour la relire.`);
+          $("#picker").click();
+        } : null },
       el("div", { class: "cover" },
         b.cover ? el("img", { src: objUrl(b.cover), alt: "", loading: "lazy" }) : "📖",
+        b.offloaded ? el("span", { class: "badge" }, "☁ libérée") : null,
         pct ? el("div", { class: "bar" }, el("i", { style: `width:${pct}%` })) : null),
       el("div", { class: "ttl" }, b.title),
-      el("div", { class: "sub" }, `${b.pages} pages` + (pct >= 98 ? " · lu ✓" : pct ? ` · ${pct}%` : ""))),
+      el("div", { class: "sub" }, `${b.pages} p. · ${fmtSize(b.size)}` + (pct >= 98 ? " · lu ✓" : pct ? ` · ${pct}%` : ""))),
     el("button", { class: "more", "aria-label": "Options", onclick: () => menu(b) }, "⋯"));
 }
 
@@ -153,6 +170,11 @@ function menu(b) {
   if (b.folder) add("⤴  Sortir du dossier", async () => { b.folder = null; await DB.putBook(b); renderLibrary(++routeToken); });
   if (b.lastReadAt) add("↺  Marquer comme non lu", async () => {
     b.lastReadAt = null; b.page = 0; b.frac = 0; await DB.putBook(b); renderLibrary(++routeToken);
+  });
+  if (!b.offloaded) add("☁️  Libérer l'espace (garde la BD dans la liste)", async () => {
+    if (confirm(`Supprimer le fichier de « ${b.title} » (${fmtSize(b.size)}) ? Elle reste dans la liste avec sa progression ; il faudra remettre le fichier pour la relire.`)) {
+      b.offloaded = true; await DB.putBook(b); await DB.removeFile(b.id); renderLibrary(++routeToken);
+    }
   });
   add("🗑  Supprimer de l'appareil", async () => {
     if (confirm(`Supprimer « ${b.title} » ?`)) { await DB.remove(b.id); renderLibrary(++routeToken); }
@@ -259,14 +281,30 @@ async function renderLibrary(token) {
         const all = [...[...groups].map(([n, l]) => ({ t: n, c: folderCard(n, l) })), ...loose.map(b => ({ t: b.title, c: card(b) }))];
         cards = all.sort((a, b) => collator.compare(a.t, b.t)).map(x => x.c); count = all.length;
       }
+      const grid = el("div", { class: "grid" });
       gridBox.replaceChildren(el("h2", {}, folder && !q ? `${count} BD` : `Bibliothèque (${count})`),
-        count ? el("div", { class: "grid" }, cards) : el("p", { class: "sub" }, folder && !q ? "Dossier vide." : "Aucun résultat."));
+        count ? grid : el("p", { class: "sub" }, folder && !q ? "Dossier vide." : "Aucun résultat."));
+      // Affichage par paquets de 60 : la liste reste fluide même avec des milliers de BD.
+      if (moreObs) moreObs.disconnect();
+      let shown = 0;
+      const sentinel = el("div", { style: "height:1px;grid-column:1/-1" });
+      const showMore = () => {
+        grid.append(...cards.slice(shown, shown + 60)); shown += 60;
+        sentinel.remove();
+        if (shown < cards.length) { grid.append(sentinel); moreObs.observe(sentinel); }
+      };
+      moreObs = new IntersectionObserver(es => es.some(e => e.isIntersecting) && showMore(), { rootMargin: "800px 0px" });
+      if (count) showMore();
     }
     drawGrid();
     const foot = el("div", { class: "foot" }, "Tes BD restent sur cet appareil, rien n'est envoyé en ligne.");
     app.append(foot);
     if (navigator.storage && navigator.storage.estimate) navigator.storage.estimate().then(s => {
-      if (s.usage) foot.textContent = `${(s.usage / 1048576).toFixed(0)} Mo utilisés · tes BD restent sur cet appareil, rien n'est envoyé en ligne.`;
+      if (!s.quota) return;
+      const used = books.reduce((n, b) => n + (b.offloaded ? 0 : b.size), 0), pct = Math.min(100, Math.round(s.usage / s.quota * 100));
+      foot.prepend(el("div", { class: "store" + (pct > 80 ? " warn" : "") },
+        el("div", { class: "meter" }, el("i", { style: `width:${Math.max(1, pct)}%` })),
+        `${fmtSize(used)} de BD · ${fmtSize(Math.max(0, s.quota - s.usage))} encore libres` + (pct > 80 ? " ⚠ presque plein" : "")));
     });
   }
   window.scrollTo(0, libScroll);
